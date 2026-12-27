@@ -1,5 +1,5 @@
 //--
-//-- FileVersion: [7] 20-11-2026 - 22:20
+//-- FileVersion: [8] 27-12-2026 - 15:28
 //--
 //-- ringFileStore - host-side automated tests for the ring_file_store
 //-- component.
@@ -60,6 +60,19 @@ typedef struct
 static failRule_t sRules[OP_COUNT][RULE_SLOTS];
 static char sDir[256];
 static int sFailErrnoValue = EIO;
+static size_t sFailMallocMinSize = 0;
+
+//-- Test-only malloc wrapper linked into the component object. Large
+//-- allocations can be rejected to exercise directory exhaustion.
+void *rfsTestMalloc(size_t size)
+{
+  if (sFailMallocMinSize != 0 && size >= sFailMallocMinSize)
+  {
+    return NULL;
+  }
+
+  return malloc(size);
+}
 
 static void failErrno(int value)
 {
@@ -2113,6 +2126,58 @@ static void testManyRecords(void)
   ringFileClose(h);
 }
 
+//-- Directory allocation failure must be reported during setup, not hidden
+//-- by an uncached scan fallback.
+static void testDirectoryAllocationFailure(void)
+{
+  char path[300];
+  ringPath(path, sizeof(path), "allocfail");
+  ringFileConfig_t cfg = meterConfig(64);
+  ringFileHandle_t *h = NULL;
+
+  sFailMallocMinSize = 1024;
+  esp_err_t err = ringFileCreate(path, &cfg, &h);
+  sFailMallocMinSize = 0;
+
+  CHECK_ERR(err, ESP_ERR_NO_MEM);
+  CHECK(h == NULL);
+
+  if (h != NULL)
+  {
+    ringFileClose(h);
+  }
+
+  CHECK(!pathExists(path));
+  unlink(path);
+}
+
+//-- A larger directory is allocated before the resize candidate switch so
+//-- allocation failure leaves the committed ring and handle unchanged.
+static void testDirectoryAllocationFailureOnResize(void)
+{
+  ringFileHandle_t *h = mustCreateMeter("allocresize", 4);
+  CHECK_ERR(addHour(h, 0u, 0u, 10u), ESP_OK);
+  CHECK_ERR(addHour(h, 0u, 1u, 11u), ESP_OK);
+
+  sFailMallocMinSize = 1024;
+  esp_err_t err = ringFileResize(h, 64);
+  sFailMallocMinSize = 0;
+
+  CHECK_ERR(err, ESP_ERR_NO_MEM);
+
+  ringFileInfo_t info;
+  memset(&info, 0, sizeof(info));
+  CHECK_ERR(ringFileGetInfo(h, &info), ESP_OK);
+  CHECK(info.capacity == 4u);
+  CHECK(info.count == 2u);
+
+  meterFull_t full;
+  memset(&full, 0, sizeof(full));
+  CHECK_ERR(ringFileReadNewest(h, &full), ESP_OK);
+  CHECK(full.keys.timeStamp == hourTs(0u, 1u));
+  ringFileClose(h);
+}
+
 //-- The slot-directory cache: committed-state queries run from RAM after
 //-- one scan per disk epoch. Guards against a regression back to the
 //-- per-query full-slot rescans (which cost >10^4 reads at this size).
@@ -2340,6 +2405,8 @@ int main(int argc, char *argv[])
     {"multipleTypes", testMultipleTypes},
     {"validateGoodRing", testValidateGoodRing},
     {"manyRecords", testManyRecords},
+    {"directoryAllocationFailure", testDirectoryAllocationFailure},
+    {"directoryAllocationFailureOnResize", testDirectoryAllocationFailureOnResize},
     {"directoryCache", testDirectoryCache},
     {"crossHandleCache", testCrossHandleCache},
     {"timeHelpers", testTimeHelpers},

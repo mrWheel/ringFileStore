@@ -1,5 +1,5 @@
 <!--
- FileVersion: [4] 19-11-2026 - 15:25
+ FileVersion: [5] 27-12-2026 - 15:40
 
  ringFileStore - host test suite README.
  Copyright (C) 2026 Willem Aandewiel (mrWheel)
@@ -54,6 +54,8 @@ every read returns them. Covered:
   resize candidate creation, writes, fsync and both renames — every
   reopened state is the complete previous or new state; a leftover
   `.rfsnew` is removed on the next read-write open;
+* slot-directory allocation failure during create and resize returns
+  `ESP_ERR_NO_MEM`, leaves no new file, and preserves the existing ring;
 * busy lock and stale lock breaking, read-only guarantees (no writes at
   all), clear plus reuse, resize 5→3→6 with oldest-evicted retention;
 * wear accounting: exactly one write per immediate add, zero writes for

@@ -1,5 +1,5 @@
 //--
-//-- FileVersion: [7] 20-11-2026 - 22:20
+//-- FileVersion: [8] 27-12-2026 - 15:28
 //--
 //-- ringFileStore - main ring_file_store component.
 //-- Copyright (C) 2026 Willem Aandewiel (mrWheel)
@@ -18,6 +18,9 @@
 
 #include "esp_err.h"
 #include "esp_log.h"
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -338,6 +341,8 @@ struct ringFileHandle_s
   uint32_t dirSlots;    //-- allocated entries in dir
   uint64_t dirEpoch;    //-- diskEpoch the directory was built for
   bool dirReady;
+  //-- Log an unavailable directory only once per handle.
+  bool dirErrorLogged;
   uint64_t diskEpoch;
   uint8_t *dirRecBuf;
 };
@@ -442,25 +447,79 @@ static void rfsFreeHandleMembers(ringFileHandle_t *h)
   }
 }
 
-static esp_err_t rfsAllocScratch(ringFileHandle_t *h)
+//-- Allocate directory storage with PSRAM preference on ESP-IDF. The
+//-- default capability fallback keeps targets without PSRAM functional.
+static void *rfsDirectoryMalloc(size_t size)
 {
-  if (h->slotBuf != NULL)
+#ifdef ESP_PLATFORM
+  return heap_caps_malloc_prefer(size, 2, MALLOC_CAP_SPIRAM,
+                                 MALLOC_CAP_DEFAULT);
+#else
+  return malloc(size);
+#endif
+}
+
+//-- Allocate or grow the directory before any query needs it. Keeping the
+//-- old buffers until both new allocations succeed preserves a usable handle
+//-- when a resize cannot obtain enough memory.
+static esp_err_t rfsAllocDirectory(ringFileHandle_t *h, uint32_t slots)
+{
+  if (h->dir != NULL && h->dirRecBuf != NULL && h->dirSlots >= slots)
   {
     return ESP_OK;
   }
 
-  h->slotBuf = (uint8_t *)malloc(h->slotSize);
-  h->keyBufA = (uint8_t *)malloc(8);
-  h->keyBufB = (uint8_t *)malloc(8);
-  h->recBuf = (uint8_t *)malloc(h->recordSize);
-
-  if (h->slotBuf == NULL || h->keyBufA == NULL || h->keyBufB == NULL ||
-      h->recBuf == NULL)
+  if ((size_t)slots > SIZE_MAX / sizeof(rfsDirEntry_t))
   {
     return ESP_ERR_NO_MEM;
   }
 
+  size_t dirSize = sizeof(rfsDirEntry_t) * (size_t)slots;
+  rfsDirEntry_t *dir = (rfsDirEntry_t *)rfsDirectoryMalloc(dirSize);
+  uint8_t *dirRecBuf = (uint8_t *)rfsDirectoryMalloc(h->recordSize);
+
+  if (dir == NULL || dirRecBuf == NULL)
+  {
+    free(dir);
+    free(dirRecBuf);
+
+    if (!h->dirErrorLogged)
+    {
+      ESP_LOGE(TAG, "slot directory allocation failed");
+      h->dirErrorLogged = true;
+    }
+
+    return ESP_ERR_NO_MEM;
+  }
+
+  free(h->dir);
+  free(h->dirRecBuf);
+  h->dir = dir;
+  h->dirRecBuf = dirRecBuf;
+  h->dirSlots = slots;
+  h->dirCount = 0;
+  h->dirReady = false;
+  h->dirErrorLogged = false;
   return ESP_OK;
+}
+
+static esp_err_t rfsAllocScratch(ringFileHandle_t *h)
+{
+  if (h->slotBuf == NULL)
+  {
+    h->slotBuf = (uint8_t *)malloc(h->slotSize);
+    h->keyBufA = (uint8_t *)malloc(8);
+    h->keyBufB = (uint8_t *)malloc(8);
+    h->recBuf = (uint8_t *)malloc(h->recordSize);
+
+    if (h->slotBuf == NULL || h->keyBufA == NULL || h->keyBufB == NULL ||
+        h->recBuf == NULL)
+    {
+      return ESP_ERR_NO_MEM;
+    }
+  }
+
+  return rfsAllocDirectory(h, rfsSlotCount(h));
 }
 
 //-- ---------------------------------------------------------------------------
@@ -769,8 +828,8 @@ static bool rfsMemberBetter(uint64_t seqA, uint32_t revA, uint64_t seqB, uint32_
 //-- Ensure the per-handle slot directory is current for the present disk
 //-- epoch. One scan of every slot feeds all committed-state queries; any
 //-- storage write through this handle bumps diskEpoch and forces a
-//-- rebuild. Returns false when the directory cannot be allocated; the
-//-- callers then fall back to the uncached full-slot scan paths.
+//-- rebuild. The directory is allocated during handle setup and before
+//-- resize; no allocation is attempted on the query path.
 static bool rfsDirEnsure(ringFileHandle_t *h)
 {
   if (h->dirReady && h->dirEpoch == h->diskEpoch)
@@ -782,24 +841,13 @@ static bool rfsDirEnsure(ringFileHandle_t *h)
 
   if (h->dir == NULL || h->dirRecBuf == NULL || h->dirSlots < slots)
   {
-    free(h->dir);
-    free(h->dirRecBuf);
-    h->dir = (rfsDirEntry_t *)malloc(sizeof(rfsDirEntry_t) * slots);
-    h->dirRecBuf = (uint8_t *)malloc(h->recordSize);
-
-    if (h->dir == NULL || h->dirRecBuf == NULL)
+    if (!h->dirErrorLogged)
     {
-      free(h->dir);
-      free(h->dirRecBuf);
-      h->dir = NULL;
-      h->dirRecBuf = NULL;
-      h->dirSlots = 0;
-      h->dirCount = 0;
-      h->dirReady = false;
-      return false;
+      ESP_LOGE(TAG, "slot directory unavailable; uncached scan required");
+      h->dirErrorLogged = true;
     }
 
-    h->dirSlots = slots;
+    return false;
   }
 
   h->dirCount = 0;
@@ -1768,16 +1816,13 @@ static esp_err_t rfsDeriveState(ringFileHandle_t *h)
     return err;
   }
 
-  //-- The geometry may have changed (resize): start from an empty cache.
-  free(h->dir);
-  h->dir = NULL;
-  free(h->dirRecBuf);
-  h->dirRecBuf = NULL;
+  //-- rfsAllocScratch() has allocated enough directory entries for the
+  //-- current geometry. Invalidate only the derived contents.
   h->dirCount = 0;
-  h->dirSlots = 0;
   h->dirReady = false;
   h->dirEpoch = 0;
   h->diskEpoch = 0;
+  h->dirErrorLogged = false;
 
   uint64_t maxSeq = 0;
   bool any = false;
@@ -3104,7 +3149,9 @@ esp_err_t ringFileGetInfo(ringFileHandle_t *handle, ringFileInfo_t *outInfo)
   return ESP_OK;
 }
 
-//-- Drop the cached slot directory so the next query rescans storage.
+//-- Invalidate the derived slot directory so the next query rescans storage.
+//-- Keep its allocation: setup owns the directory and query-time invalidation
+//-- must not reintroduce an allocation failure or the uncached scan fallback.
 //-- A handle always sees its own writes; this is only needed by a
 //-- long-lived handle that must observe commits made through another
 //-- handle. Short-lived readers (open, query, close) never need it.
@@ -3116,13 +3163,9 @@ esp_err_t ringFileCacheInvalidate(ringFileHandle_t *handle)
   }
 
   RFS_ENTER(handle);
-  free(handle->dir);
-  handle->dir = NULL;
-  free(handle->dirRecBuf);
-  handle->dirRecBuf = NULL;
   handle->dirCount = 0;
-  handle->dirSlots = 0;
   handle->dirReady = false;
+  handle->dirEpoch = 0;
   RFS_EXIT(handle);
   return ESP_OK;
 }
@@ -3387,6 +3430,16 @@ esp_err_t ringFileResize(ringFileHandle_t *handle, uint32_t newCapacity)
   {
     RFS_EXIT(handle);
     return ESP_ERR_INVALID_SIZE;
+  }
+
+  //-- Reserve the larger directory before creating or switching the
+  //-- candidate. If this fails, the committed file and handle are untouched.
+  err = rfsAllocDirectory(handle, newCapacity + 1u);
+
+  if (err != ESP_OK)
+  {
+    RFS_EXIT(handle);
+    return err;
   }
 
   //-- Build the candidate on the same volume. The original file stays open
