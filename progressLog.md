@@ -1,5 +1,5 @@
 <!--
- FileVersion: [6] 20-11-2026 - 22:20
+ FileVersion: [7] 27-12-2026 - 15:40
 
  ringFileStore - progress log: what was tried per session and the result.
  Copyright (C) 2026 Willem Aandewiel (mrWheel)
@@ -11,6 +11,19 @@
 Format: DD-MM-YYYY - HH:MM — what was tried, result, errors/findings.
 See the repository README for the logging rules. All documentation in
 English.
+
+## 27-12-2026
+
+- 15:40 — Fixed issue #1: the slot directory and scan buffer are allocated
+  during handle setup and before resize with PSRAM-preferred heap caps;
+  allocation failure is logged and returned as `ESP_ERR_NO_MEM`, and cache
+  invalidation retains the allocation. Added create/resize allocation-fault
+  tests. Host suite: 700 checks, 0 failures; ASan/UBSan also clean.
+  ESP-IDF 6.0.2 build passed. The attached `/dev/cu.usbmodem202401` module
+  is quad flash/8 MB with 8 MB octal PSRAM, unlike the repository defaults;
+  a scratch quad/8 MB `SPIRAM_USE_CAPS_ALLOC` build was flashed and the full
+  example reached `example finished` in approximately 4.7 s with no resets or errors.
+  The project defaults were not changed.
 
 ## 18-11-2026
 

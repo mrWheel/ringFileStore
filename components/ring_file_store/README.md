@@ -1,5 +1,5 @@
 <!--
- FileVersion: [5] 20-11-2026 - 22:20
+ FileVersion: [6] 27-12-2026 - 15:40
 
  ringFileStore - component README: usage, binary format, commit protocol.
  Copyright (C) 2026 Willem Aandewiel (mrWheel)
@@ -147,7 +147,7 @@ locking, buffered mode and the commit protocol are mode-independent.
 | `ringFileIteratorGetSlot` | bucketId (`period % capacity`) of the record the cursor last returned — the logical slot (`RING_FILE_SLOT_STAGED` for an unflushed staged record). For diagnostics and test logging. |
 | `ringFileResize` | Change capacity through a verified candidate file plus an atomic rename switch. Shrink keeps the newest buckets that fit. Capacity ≥ 1. Persists the new capacity. |
 | `ringFileGetInfo` | count, capacity, payload size, stored record size, `schemaId`, granularity, storage size, pending count, dirty. |
-| `ringFileCacheInvalidate` | Drop the internal slot directory cache so the next query rescans. Only a long-lived handle that must observe commits made through another handle needs this; a handle always sees its own writes. |
+| `ringFileCacheInvalidate` | Invalidate the derived slot directory so the next query rescans, while retaining its allocation. Only a long-lived handle that must observe commits made through another handle needs this; a handle always sees its own writes. |
 | `ringFileSync` | Commit pending buffered data and synchronize through the backend. |
 | `ringFileValidate` | Stand-alone read-only integrity check; distinguishes bad metadata from bad record slots and reports stray resize files. |
 | `ringFileBreakStaleLock` | Remove the `<path>.lck` lock file left by an interrupted run. Only for use right after a reset, before the first open, when no live handle can exist. |
@@ -286,6 +286,12 @@ cache is a read-time accelerator only: the on-disk committed state is
 unchanged and the cache is always rebuilt from storage after a write
 through the handle, so recovery semantics never depend on it.
 
+The directory and its scan buffer are allocated during handle setup and
+before a resize candidate is created. On ESP-IDF, `heap_caps_malloc_prefer()`
+uses PSRAM first and falls back to the default heap. Allocation failure is
+logged once per handle and returned as `ESP_ERR_NO_MEM`; cache invalidation
+never allocates or releases the directory.
+
 ### Resize
 
 `ringFileResize` flushes staged data, then:
@@ -395,9 +401,9 @@ valid slot) feeds all membership, ranking and neighbor selection in RAM.
 Any storage write through the handle bumps an internal disk epoch and
 forces exactly one rebuild on the next query. A long-lived handle that
 must observe commits made through **another** handle calls
-`ringFileCacheInvalidate()` to drop the cache; short-lived readers
-(open, query, close) never need it, and a handle always sees its own
-writes immediately.
+`ringFileCacheInvalidate()` to invalidate the derived contents; short-lived
+readers (open, query, close) never need it, and a handle always sees its own
+writes immediately. The directory allocation is retained for the next scan.
 
 The cache costs `(capacity + 1) × ~40 bytes` per handle plus one
 `storedRecordSize` build buffer; capacity stays bounded by

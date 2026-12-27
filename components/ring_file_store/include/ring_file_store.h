@@ -1,5 +1,5 @@
 //--
-//-- FileVersion: [7] 20-11-2026 - 22:20
+//-- FileVersion: [8] 27-12-2026 - 15:40
 //--
 //-- ringFileStore - public C API of the ring_file_store component.
 //-- Copyright (C) 2026 Willem Aandewiel (mrWheel)
@@ -268,7 +268,8 @@ typedef struct ringFileHandle_s ringFileHandle_t;
 
 //-- Create an empty ring file exclusively and return it open read-write.
 //-- Fails with RING_FILE_STORE_ERR_ALREADY_EXISTS if the path exists; it
-//-- never recreates or truncates an existing file.
+//-- never recreates or truncates an existing file. If the slot directory
+//-- cannot be allocated, returns ESP_ERR_NO_MEM without creating the file.
 esp_err_t ringFileCreate(const char *path, const ringFileConfig_t *config,
                          ringFileHandle_t **outHandle);
 
@@ -276,7 +277,8 @@ esp_err_t ringFileCreate(const char *path, const ringFileConfig_t *config,
 //-- match the expectation, otherwise RING_FILE_STORE_ERR_SCHEMA_MISMATCH.
 //-- Capacity comes from the file. A read-write open may perform recovery
 //-- writes. A read-only open never writes; if recovery is required it fails
-//-- with RING_FILE_STORE_ERR_RECOVERY_REQUIRED.
+//-- with RING_FILE_STORE_ERR_RECOVERY_REQUIRED. If the slot directory cannot
+//-- be allocated, returns ESP_ERR_NO_MEM without changing the file.
 esp_err_t ringFileOpen(const char *path, const ringFileOpenConfig_t *openConfig,
                        ringFileHandle_t **outHandle);
 
@@ -375,16 +377,18 @@ esp_err_t ringFileIteratorGetSlot(ringFileHandle_t *handle,
 //-- be >= 1; capacity 1 is supported. The new capacity is persisted. The
 //-- resize runs through a candidate file on the same volume, verified
 //-- before an atomic switch; the committed ring is preserved on recoverable
-//-- errors. Pending staged data is committed first. Temporary storage:
-//-- roughly header + (retainedCount + 1) * slotSize bytes on the volume.
+//-- errors. If directory reservation fails, returns ESP_ERR_NO_MEM before
+//-- candidate creation. Pending staged data is committed first. Temporary
+//-- storage: roughly header + (retainedCount + 1) * slotSize bytes on the volume.
 esp_err_t ringFileResize(ringFileHandle_t *handle, uint32_t newCapacity);
 
 esp_err_t ringFileGetInfo(ringFileHandle_t *handle, ringFileInfo_t *outInfo);
 
-//-- Drop the internal slot-directory cache so the next query rescans
-//-- storage. Committed-state queries (keyed reads, oldest/newest,
-//-- iteration, info counts) are served from one cached slot scan per disk
-//-- epoch; any write through this handle refreshes the cache automatically.
+//-- Invalidate the internal slot-directory cache so the next query rescans
+//-- storage without releasing its allocation. Committed-state queries
+//-- (keyed reads, oldest/newest, iteration, info counts) are served from one
+//-- cached slot scan per disk epoch; any write through this handle refreshes
+//-- the cache automatically.
 //-- This call is only needed by a long-lived handle that must observe
 //-- commits made through another handle. Short-lived readers that open,
 //-- query and close never need it.
